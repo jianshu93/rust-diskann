@@ -147,6 +147,37 @@ pub(crate) struct Candidate {
     id: u32,
 }
 
+/// Opt-in structural events collected during one Vamana beam search.
+///
+/// `discovered_nodes` contains the entry point followed by every node whose
+/// query distance was evaluated for the first time. `expanded_nodes` is the
+/// subset whose outgoing adjacency row was inspected. Each non-entry node has
+/// one matching `first_discovery_edges` record describing how it was first
+/// reached.
+///
+/// This is populated only by [`DiskANN::search_with_trace`]. Ordinary index
+/// building and ordinary search retain their original code paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchTrace {
+    /// Entry point used for the search.
+    pub entry_point: u32,
+    /// Nodes with a first query-to-vector distance evaluation, in discovery order.
+    pub discovered_nodes: Vec<u32>,
+    /// Nodes popped from the frontier and expanded, in expansion order.
+    pub expanded_nodes: Vec<u32>,
+    /// Directed `(source, target)` edges responsible for first discoveries.
+    pub first_discovery_edges: Vec<(u32, u32)>,
+}
+
+/// Standard nearest-neighbor results plus an explicitly requested search trace.
+#[derive(Clone, Debug)]
+pub struct SearchTraceResult {
+    /// Sorted `(node_id, distance)` search results.
+    pub neighbors: Vec<(u32, f32)>,
+    /// Structural events recorded while producing `neighbors`.
+    pub trace: SearchTrace,
+}
+
 /// One beam-search implementation shared by legacy static and dynamic storage.
 /// Storage adapters provide distances and the currently visible neighbor view.
 pub(crate) fn graph_search(
@@ -191,6 +222,62 @@ pub(crate) fn graph_search(
     let mut results = work.into_vec();
     results.sort_by(|a, b| a.dist.total_cmp(&b.dist));
     results
+}
+
+/// Instrumented counterpart to [`graph_search`].
+///
+/// It intentionally has its own implementation so that the normal search
+/// path remains untouched when tracing is not requested.
+pub(crate) fn graph_search_with_trace(
+    start_id: u32,
+    beam_width: usize,
+    mut distance: impl FnMut(u32) -> f32,
+    mut neighbors: impl FnMut(u32) -> Vec<u32>,
+) -> (Vec<Candidate>, SearchTrace) {
+    let beam_width = beam_width.max(1);
+    let start = Candidate {
+        dist: distance(start_id),
+        id: start_id,
+    };
+    let mut trace = SearchTrace {
+        entry_point: start_id,
+        discovered_nodes: vec![start_id],
+        ..SearchTrace::default()
+    };
+    let mut visited = HashSet::from([start_id]);
+    let mut frontier = BinaryHeap::from([Reverse(start)]);
+    let mut work = BinaryHeap::from([start]);
+
+    while let Some(Reverse(best)) = frontier.peek().copied() {
+        if work.len() >= beam_width && best.dist >= work.peek().unwrap().dist {
+            break;
+        }
+        let Reverse(current) = frontier.pop().unwrap();
+        trace.expanded_nodes.push(current.id);
+        for neighbor in neighbors(current.id) {
+            if !visited.insert(neighbor) {
+                continue;
+            }
+            trace.discovered_nodes.push(neighbor);
+            trace.first_discovery_edges.push((current.id, neighbor));
+            let candidate = Candidate {
+                dist: distance(neighbor),
+                id: neighbor,
+            };
+            if work.len() < beam_width {
+                work.push(candidate);
+                frontier.push(Reverse(candidate));
+            } else if candidate.dist < work.peek().unwrap().dist {
+                work.pop();
+                work.push(candidate);
+                frontier.push(Reverse(candidate));
+            }
+        }
+    }
+
+    let mut results = work.into_vec();
+    results.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    (results, trace)
 }
 impl PartialEq for Candidate {
     fn eq(&self, other: &Self) -> bool {
@@ -1170,6 +1257,70 @@ where
         results.into_iter().map(|c| (c.id, c.dist)).collect()
     }
 
+    /// Runs the same beam search as [`Self::search_with_dists`] while recording
+    /// its structural traversal. This opt-in method does not affect ordinary
+    /// search or Vamana graph construction.
+    pub fn search_with_trace(&self, query: &[T], k: usize, beam_width: usize) -> SearchTraceResult {
+        if let Some(dynamic) = &self.dynamic {
+            return dynamic.search_with_trace(query, k, beam_width);
+        }
+        assert_eq!(
+            query.len(),
+            self.dim,
+            "Query dim {} != index dim {}",
+            query.len(),
+            self.dim
+        );
+
+        let (mut results, trace) = graph_search_with_trace(
+            self.medoid_id,
+            beam_width,
+            |id| self.distance_to(query, id as usize),
+            |id| {
+                self.get_neighbors(id)
+                    .iter()
+                    .copied()
+                    .filter(|neighbor| *neighbor != PAD_U32)
+                    .collect()
+            },
+        );
+        results.truncate(k);
+        SearchTraceResult {
+            neighbors: results
+                .into_iter()
+                .map(|candidate| (candidate.id, candidate.dist))
+                .collect(),
+            trace,
+        }
+    }
+
+    /// Static graph entry point used by ordinary Vamana search.
+    pub fn entry_point_id(&self) -> u32 {
+        self.medoid_id
+    }
+
+    /// Returns the currently visible outgoing graph neighbors for one node.
+    ///
+    /// For a static index this reads its immutable mmap adjacency row. During a
+    /// dynamic update it returns only live, version-valid neighbors.
+    pub fn out_neighbors(&self, node_id: u32) -> Result<Vec<u32>, DiskAnnError> {
+        if let Some(dynamic) = &self.dynamic {
+            return dynamic.out_neighbors(node_id);
+        }
+        if node_id as usize >= self.num_vectors {
+            return Err(DiskAnnError::IndexError(format!(
+                "node ID {node_id} is outside the static index with {} vectors",
+                self.num_vectors
+            )));
+        }
+        Ok(self
+            .get_neighbors(node_id)
+            .iter()
+            .copied()
+            .filter(|neighbor| *neighbor != PAD_U32)
+            .collect())
+    }
+
     /// search but only return neighbor ids
     pub fn search(&self, query: &[T], k: usize, beam_width: usize) -> Vec<u32> {
         self.search_with_dists(query, k, beam_width)
@@ -1925,6 +2076,75 @@ mod tests {
         let v = index.get_vector(nns[0] as usize);
         assert!(euclid(&q, &v) < 1.0);
 
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn traced_search_matches_default_search_and_records_graph_events() {
+        let path = "test_traced_search.db";
+        let _ = fs::remove_file(path);
+        let vectors = vec![
+            vec![0.0, 0.0],
+            vec![1.0, 0.0],
+            vec![0.0, 1.0],
+            vec![1.0, 1.0],
+            vec![0.5, 0.5],
+            vec![2.0, 2.0],
+        ];
+        let index = DiskANN::<f32, DistL2>::build_index_with_params(
+            &vectors,
+            DistL2,
+            path,
+            DiskAnnParams {
+                max_degree: 4,
+                build_beam_width: 16,
+                alpha: 1.2,
+                extra_seeds: 1,
+            },
+        )
+        .unwrap();
+        // Trace execution is intentionally a separate implementation so that
+        // normal search remains uninstrumented. Exercise multiple traversal
+        // shapes to guarantee its neighbors remain exactly identical.
+        for beam in [1, 2, 4, 16] {
+            for query in &vectors {
+                let ordinary = index.search_with_dists(query, 3, beam);
+                let traced = index.search_with_trace(query, 3, beam);
+                assert_eq!(traced.neighbors, ordinary);
+            }
+        }
+
+        let query = vec![0.9, 0.9];
+        let traced = index.search_with_trace(&query, 3, 16);
+
+        assert_eq!(traced.trace.entry_point, index.entry_point_id());
+        assert_eq!(
+            traced.trace.discovered_nodes.first(),
+            Some(&index.entry_point_id())
+        );
+        assert!(
+            traced
+                .trace
+                .expanded_nodes
+                .contains(&index.entry_point_id())
+        );
+        assert_eq!(
+            traced.trace.first_discovery_edges.len() + 1,
+            traced.trace.discovered_nodes.len()
+        );
+        let unique_discoveries = traced
+            .trace
+            .discovered_nodes
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            unique_discoveries.len(),
+            traced.trace.discovered_nodes.len()
+        );
+        for (source, target) in traced.trace.first_discovery_edges {
+            assert!(index.out_neighbors(source).unwrap().contains(&target));
+        }
         let _ = fs::remove_file(path);
     }
 

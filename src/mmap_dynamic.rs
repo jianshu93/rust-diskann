@@ -1,6 +1,9 @@
 //! Fixed-layout, mmap-backed dynamic DiskANN with MERIT deletion repair.
 
-use super::{Candidate, DiskANN, DiskAnnError, PAD_U32, graph_search};
+use super::{
+    Candidate, DiskANN, DiskAnnError, PAD_U32, SearchTraceResult, graph_search,
+    graph_search_with_trace,
+};
 use anndists::prelude::Distance;
 use log::debug;
 use memmap2::{MmapMut, MmapOptions};
@@ -542,6 +545,43 @@ where
             .take(k)
             .map(|x| (x.id, x.dist))
             .collect()
+    }
+
+    pub(crate) fn search_with_trace(
+        &self,
+        query: &[T],
+        k: usize,
+        beam: usize,
+    ) -> SearchTraceResult {
+        if self.is_empty() || !self.is_valid(self.meta.medoid_id) {
+            return SearchTraceResult {
+                neighbors: Vec::new(),
+                trace: Default::default(),
+            };
+        }
+        let (results, trace) = graph_search_with_trace(
+            self.meta.medoid_id,
+            beam,
+            |id| self.dist.eval(query, self.vector(id)),
+            |id| self.live_neighbors(id),
+        );
+        SearchTraceResult {
+            neighbors: results
+                .into_iter()
+                .take(k)
+                .map(|candidate| (candidate.id, candidate.dist))
+                .collect(),
+            trace,
+        }
+    }
+
+    pub(crate) fn out_neighbors(&self, id: u32) -> Result<Vec<u32>, DiskAnnError> {
+        if !self.is_valid(id) {
+            return Err(DiskAnnError::IndexError(format!(
+                "node ID {id} is not live in the dynamic index"
+            )));
+        }
+        Ok(self.live_neighbors(id))
     }
 
     pub(crate) fn get_vector(&self, id: usize) -> Vec<T> {

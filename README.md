@@ -17,6 +17,16 @@ This implementation follows the DiskANN paper's approach:
 - Supporting Euclidean, Cosine, Hamming and other distance metrics via a generic distance trait
 - Maintaining minimal memory footprint during search operations
 
+### Opt-in Query Traversal Tracing
+
+`search_with_trace` is an analysis-only counterpart to ordinary beam search.
+It records the medoid entry point, nodes first discovered by a query, nodes
+whose adjacency rows were expanded, and the directed edge responsible for each
+first discovery. The normal builder, mmap format, `search`, and
+`search_with_dists` paths are unchanged unless this explicit API is called.
+This supports external workload analyses such as identifying Vamana traffic
+hubs and hub-to-hub highway edges without maintaining a second graph format.
+
 ### Dynamic MERIT Deletion
 
 Dynamic deletion follows the MERIT algorithm:
@@ -79,6 +89,7 @@ Commit is a sequential pass over the workspace followed by a sequential write of
 - **Stale-edge safety**: Stores edge and node versions in parallel fixed-size regions, preventing old incoming edges from becoming valid when a deleted slot is reused.
 - **Default routability-aware deletion guard**: Every `begin_updates` session retains a small dispersed landmark pool and ordinary deletion APIs run virtual beam-search probes before graph mutation. Batches that lose a landmark route reachable before virtual deletion are deferred without mutation. `disable_routability_guard()` is the explicit opt-out. The guard is in-memory only and does not change the static file format.
 - **Beam-search query algorithm**: Uses a medoid entry point and beam search over the graph, typically visiting only a small fraction of indexed vectors
+- **Opt-in traversal trace**: `search_with_trace` records discovery and expansion events for graph analysis while leaving ordinary search and construction untouched.
 - **Generic over vector element type and distance**: Works with generic T and any anndists::Distance<T>, supporting use cases beyond standard floating-point ANN
 - **Distance metrics**: Support for Euclidean, Cosine and Hamming similarity et.al. via [anndists](https://crates.io/crates/anndists). A generic distance trait that can be extended to other distances
 - **Medoid-based entry points**:  Uses an approximate medoid as the default search entry point
